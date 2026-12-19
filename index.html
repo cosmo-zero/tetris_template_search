@@ -209,7 +209,8 @@
   .piece-btn[data-p="J"].active { background: rgba(59,130,246,0.22); border-color: var(--piece-J); color: var(--piece-J); }
   .piece-btn[data-p="L"].active { background: rgba(249,115,22,0.22); border-color: var(--piece-L); color: var(--piece-L); }
 
-  select {
+  select,
+  #maxResultsInput {
     background: var(--bg-input);
     color: var(--text-main);
     border: 1px solid var(--border);
@@ -220,7 +221,8 @@
     outline: none;
   }
 
-  select:focus {
+  select:focus,
+  #maxResultsInput:focus {
     border-color: var(--accent);
   }
 
@@ -663,14 +665,16 @@
       </select>
     </div>
 
-    <!-- 4. Preset & Start/Stop -->
+    <!-- 4. Preset, result limit & Start/Stop -->
     <div class="control-block">
       <div class="control-label"><span>探索プリセット / 実行</span></div>
       <select id="presetSelect">
-        <option value="fast">軽量（上限300件 / 試行数400）</option>
-        <option value="std" selected>標準（上限800件 / 試行数800）</option>
-        <option value="deep">精密（上限2000件 / 試行数1500）</option>
+        <option value="fast" data-max-results="300" data-trials="400">軽量（試行数400）</option>
+        <option value="std" data-max-results="800" data-trials="800" selected>標準（試行数800）</option>
+        <option value="deep" data-max-results="10000" data-trials="1500">精密（試行数1500）</option>
       </select>
+      <label class="control-label" for="maxResultsInput">保存する結果の上限（件）</label>
+      <input id="maxResultsInput" type="number" min="1" step="1" value="800" required>
       <div class="action-row">
         <button class="btn-primary" id="btnStart">探索開始</button>
         <button class="btn-danger" id="btnStop" disabled>停止</button>
@@ -1065,9 +1069,10 @@ function searchPartition(part, kTarget, rTarget, maxCounts, minCounts, maxSoluti
   const counts = new Int8Array(7);
   const chosen = new Array(kTarget);
   let found = 0;
+  let stopped = false;
 
   function dfsResidue(depth, startIdx, lo, hi, resUsed) {
-    if (found >= maxSolutions) return;
+    if (stopped || found >= maxSolutions) return;
     if (depth === kTarget) {
       if (resUsed !== rTarget) return;
       if (minCounts) {
@@ -1076,7 +1081,7 @@ function searchPartition(part, kTarget, rTarget, maxCounts, minCounts, maxSoluti
       const dag = verifyHardDropPartition(chosen, kTarget, lo, hi, part);
       if (dag) {
         found++;
-        onLeaf(chosen, counts, lo, hi, dag);
+        stopped = onLeaf(chosen, counts, lo, hi, dag) === false;
       }
       return;
     }
@@ -1092,12 +1097,12 @@ function searchPartition(part, kTarget, rTarget, maxCounts, minCounts, maxSoluti
       chosen[depth] = pl;
       dfsResidue(depth + 1, i + 1, lo | pl.lo, hi | pl.hi, resUsed + 4);
       counts[pl.p]--;
-      if (found >= maxSolutions) return;
+      if (stopped || found >= maxSolutions) return;
     }
   }
 
   function dfsReq(depth, reqStart, lo, hi, resUsed, reqFilled) {
-    if (found >= maxSolutions) return;
+    if (stopped || found >= maxSolutions) return;
 
     let idx = reqStart;
     while (idx < totalReq) {
@@ -1125,7 +1130,7 @@ function searchPartition(part, kTarget, rTarget, maxCounts, minCounts, maxSoluti
       chosen[depth] = pl;
       dfsReq(depth + 1, idx + 1, lo | pl.lo, hi | pl.hi, resUsed + pl.resCount, reqFilled + pl.reqCov);
       counts[pl.p]--;
-      if (found >= maxSolutions) return;
+      if (stopped || found >= maxSolutions) return;
     }
   }
 
@@ -1415,8 +1420,11 @@ self.onmessage = function(e) {
 
   let taskIdx = 0;
   let lastProgressTime = 0;
-  const MAX_SMALL_LEAVES = 60000;
-  const MAX_LARGE_LEAVES = 120000;
+  // Expand the partition search and the per-piece-count buckets together.
+  const searchScale = Math.max(1, maxResults / 2000);
+  const maxSmallLeaves = Math.ceil(60000 * searchScale);
+  const maxLargeLeaves = Math.ceil(120000 * searchScale);
+  const maxLeavesPerCounts = Math.ceil(350 * searchScale);
 
   for (const task of tasks) {
     if (results.length >= maxResults) break;
@@ -1452,12 +1460,16 @@ self.onmessage = function(e) {
     const smallMin = new Int8Array(7).fill(99);
     const smallMax = new Int8Array(7).fill(0);
 
-    const smallFound = searchPartition(smallPart, smallK, smallR, maxTotal, null, MAX_SMALL_LEAVES, (chosen, counts, lo, hi, dag) => {
+    const smallFound = searchPartition(smallPart, smallK, smallR, maxTotal, null, maxSmallLeaves, (chosen, counts, lo, hi, dag) => {
       const key = packCounts(counts[0], counts[1], counts[2], counts[3], counts[4], counts[5], counts[6]);
       for (let p = 0; p < 7; p++) {
         if (counts[p] < smallMin[p]) smallMin[p] = counts[p];
         if (counts[p] > smallMax[p]) smallMax[p] = counts[p];
       }
+      let arr = smallMap.get(key);
+      if (!arr) { arr = []; smallMap.set(key, arr); }
+      if (arr.length >= maxLeavesPerCounts) return;
+
       const pieces = new Int8Array(smallK);
       const touchesStruct = new Uint8Array(smallK);
       const cells = [];
@@ -1466,11 +1478,7 @@ self.onmessage = function(e) {
         touchesStruct[i] = chosen[i].touchesStruct ? 1 : 0;
         cells.push(chosen[i].cells);
       }
-      let arr = smallMap.get(key);
-      if (!arr) { arr = []; smallMap.set(key, arr); }
-      if (arr.length < 350) {
-        arr.push({ lo, hi, pieces, touchesStruct, cells, order: dag.order, adj: dag.adj });
-      }
+      arr.push({ lo, hi, pieces, touchesStruct, cells, order: dag.order, adj: dag.adj });
     });
 
     if (leftSmaller) totalLeft += smallFound;
@@ -1490,9 +1498,7 @@ self.onmessage = function(e) {
       }
     }
 
-    const largeFound = searchPartition(largePart, largeK, largeR, largeMax, largeMin, MAX_LARGE_LEAVES, (chosen, counts, lo, hi, dag) => {
-      if (results.length >= maxResults) return;
-
+    const largeFound = searchPartition(largePart, largeK, largeR, largeMax, largeMin, maxLargeLeaves, (chosen, counts, lo, hi, dag) => {
       const compKeys = [];
       if (!allowOmitOneNonT) {
         const c0 = maxTotal[0] - counts[0], c1 = maxTotal[1] - counts[1], c2 = exactT - counts[2];
@@ -1538,7 +1544,6 @@ self.onmessage = function(e) {
         }
 
         for (let mi = 0; mi < matches.length; mi++) {
-          if (results.length >= maxResults) return;
           const sLeaf = matches[mi];
           const L = leftSmaller ? sLeaf : largeLeaf;
           const R = leftSmaller ? largeLeaf : sLeaf;
@@ -1587,6 +1592,7 @@ self.onmessage = function(e) {
             rightPieces: Array.from(R.pieces).map(p => PIECE_NAMES[p]).sort().join(''),
             steps
           });
+          if (results.length >= maxResults) return false;
         }
       }
     });
@@ -1633,6 +1639,7 @@ self.onmessage = function(e) {
   const baseModeSelect = document.getElementById('baseModeSelect');
   const entryModeSelect = document.getElementById('entryModeSelect');
   const presetSelect = document.getElementById('presetSelect');
+  const maxResultsInput = document.getElementById('maxResultsInput');
   const splitSummary = document.getElementById('splitSummary');
   const bagFormula = document.getElementById('bagFormula');
   const infoNotice = document.getElementById('infoNotice');
@@ -1760,6 +1767,10 @@ self.onmessage = function(e) {
   chkParity0.addEventListener('change', applyFiltersAndSort);
   chkUniqueRes.addEventListener('change', applyFiltersAndSort);
 
+  presetSelect.addEventListener('change', () => {
+    maxResultsInput.value = presetSelect.selectedOptions[0].dataset.maxResults;
+  });
+
   function stopWorker() {
     if (worker) { worker.terminate(); worker = null; }
     btnStart.disabled = false;
@@ -1772,6 +1783,13 @@ self.onmessage = function(e) {
   });
 
   btnStart.addEventListener('click', () => {
+    const maxResults = maxResultsInput.valueAsNumber;
+    if (!Number.isSafeInteger(maxResults) || maxResults < 1) {
+      statusText.textContent = '結果の上限には1以上の整数を入力してください';
+      maxResultsInput.focus();
+      return;
+    }
+
     stopWorker();
     stopPlayback();
 
@@ -1783,9 +1801,7 @@ self.onmessage = function(e) {
       return;
     }
 
-    const preset = presetSelect.value;
-    const maxResults = preset === 'fast' ? 300 : (preset === 'deep' ? 2000 : 800);
-    const simTrials = preset === 'fast' ? 400 : (preset === 'deep' ? 1500 : 800);
+    const simTrials = Number(presetSelect.selectedOptions[0].dataset.trials);
 
     const src = document.getElementById('worker-source').textContent;
     const blob = new Blob([src], { type: 'application/javascript' });
@@ -1810,7 +1826,10 @@ self.onmessage = function(e) {
         statResidues.textContent = msg.uniqueResidues.toLocaleString();
       } else if (msg.type === 'done') {
         progressBar.style.width = '100%';
-        statusText.textContent = `完了 (${msg.results.length}件)`;
+        const saved = msg.results.length.toLocaleString();
+        statusText.textContent = msg.results.length >= maxResults
+          ? `設定上限に到達（${saved}件）`
+          : `探索終了（${saved}件 / 上限${maxResults.toLocaleString()}件）`;
         elapsedText.textContent = msg.elapsed + ' ms';
         statParts.textContent = `${msg.totalLeft.toLocaleString()} / ${msg.totalRight.toLocaleString()}`;
         statJoined.textContent = msg.totalJoined.toLocaleString();
